@@ -1,0 +1,53 @@
+name: Build Study for Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Type-check & build frontend
+        run: npm run build
+
+      - name: Build Tauri Windows app & NSIS installer
+        run: npx tauri build
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-release/portable | Out-Null
+          Copy-Item src-tauri/target/release/study.exe dist-release/portable/Study.exe
+          Compress-Archive -Path dist-release/portable/Study.exe -DestinationPath dist-release/Study-Windows-Portable.zip -Force
+
+      - name: Upload Windows Installer (Recommended)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Study-Windows-Installer
+          path: src-tauri/target/release/bundle/nsis/*.exe
+
+      - name: Upload Portable ZIP (Optional)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Study-Windows-Portable
+          path: dist-release/Study-Windows-Portable.zip

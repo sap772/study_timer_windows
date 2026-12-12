@@ -273,7 +273,42 @@ impl AppRuntime {
 
 struct SharedState(Arc<Mutex<AppRuntime>>);
 
+fn tray_tooltip(engine: &TimerEngine) -> String {
+    let phase = engine.phase;
+    let disp = engine.displayed_seconds();
+    match phase {
+        TimerPhase::Running => {
+            let countdown = engine
+                .session
+                .as_ref()
+                .map(|s| s.mode == StudyMode::Focus)
+                .unwrap_or(false);
+            let clock = if countdown {
+                crate::core::StudyFormat::countdown(disp)
+            } else {
+                crate::core::StudyFormat::clock(disp)
+            };
+            format!("Study · {clock}")
+        }
+        TimerPhase::BreakRunning => {
+            let clock = if engine.is_break_stopwatch() {
+                crate::core::StudyFormat::clock(disp)
+            } else {
+                crate::core::StudyFormat::countdown(disp)
+            };
+            format!("Study · Break {clock}")
+        }
+        TimerPhase::Paused | TimerPhase::BreakPaused => "Study · Paused".to_string(),
+        TimerPhase::AwaitingConfirmation => "Study · Still studying?".to_string(),
+        _ => "Study".to_string(),
+    }
+}
+
 fn emit_snapshot(app: &AppHandle, snap: &AppSnapshot) {
+    if let Some(tray) = app.tray_by_id("study-tray") {
+        let tip = tray_tooltip(&snap.engine);
+        let _ = tray.set_tooltip(Some(&tip));
+    }
     let _ = app.emit("study-state", snap);
 }
 
@@ -469,6 +504,12 @@ fn start_break(
         return Ok(guard.snapshot());
     }
     guard.break_finished = false;
+    // If a previous paused session exists from an earlier day, finish & save it first
+    if guard.engine.phase == TimerPhase::Paused && guard.engine.previous_session_id.is_some() {
+        let sample = guard.clock.sample();
+        guard.engine.finish(sample);
+        guard.persist(&HashSet::new(), false, false);
+    }
     let sample = guard.clock.sample();
     guard.engine.start_break(seconds, sample, timing);
     guard.persist(&HashSet::new(), false, false);
@@ -637,7 +678,8 @@ fn delete_session(
         // Force clear if not yet completed
         if guard.engine.session.as_ref().map(|s| s.id) == Some(session_id) {
             guard.engine = TimerEngine::default();
-            guard.engine.update_study_day(guard.clock.sample());
+            let sample = guard.clock.sample();
+            guard.engine.update_study_day(sample);
         }
     }
     guard.sessions.retain(|s| s.id != session_id);
@@ -848,14 +890,16 @@ pub fn run() {
             {
                 let rt_for_device = runtime.clone();
                 let handle_for_device = handle.clone();
-                let monitor = DeviceMonitor::start(move |reason| {
+                let monitor = DeviceMonitor::start(move |maybe_reason| {
                     if let Ok(mut guard) = rt_for_device.lock() {
-                        guard.start_delay_remaining = None;
-                        guard.pending_start = None;
-                        if guard.engine.phase.is_ticking() {
-                            let sample = guard.clock.sample();
-                            guard.engine.pause(reason, sample);
-                            guard.persist(&HashSet::new(), false, false);
+                        if let Some(reason) = maybe_reason {
+                            guard.start_delay_remaining = None;
+                            guard.pending_start = None;
+                            if guard.engine.phase.is_ticking() {
+                                let sample = guard.clock.sample();
+                                guard.engine.pause(reason, sample);
+                                guard.persist(&HashSet::new(), false, false);
+                            }
                         }
                         let snap = guard.snapshot();
                         drop(guard);
@@ -953,7 +997,6 @@ pub fn run() {
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 let mut maybe_snap = None;
-                let mut tooltip_text: Option<String> = None;
 
                 if let Ok(mut guard) = rt_tick.lock() {
                     let mut changed = false;
@@ -1021,48 +1064,10 @@ pub fn run() {
                     }
 
                     if changed {
-                        let phase = guard.engine.phase;
-                        let disp = guard.engine.displayed_seconds();
-                        tooltip_text = Some(match phase {
-                            TimerPhase::Running => {
-                                let countdown = guard
-                                    .engine
-                                    .session
-                                    .as_ref()
-                                    .map(|s| s.mode == StudyMode::Focus)
-                                    .unwrap_or(false);
-                                let clock = if countdown {
-                                    crate::core::StudyFormat::countdown(disp)
-                                } else {
-                                    crate::core::StudyFormat::clock(disp)
-                                };
-                                format!("Study · {clock}")
-                            }
-                            TimerPhase::BreakRunning => {
-                                let clock = if guard.engine.is_break_stopwatch() {
-                                    crate::core::StudyFormat::clock(disp)
-                                } else {
-                                    crate::core::StudyFormat::countdown(disp)
-                                };
-                                format!("Study · Break {clock}")
-                            }
-                            TimerPhase::Paused | TimerPhase::BreakPaused => {
-                                "Study · Paused".to_string()
-                            }
-                            TimerPhase::AwaitingConfirmation => {
-                                "Study · Still studying?".to_string()
-                            }
-                            _ => "Study".to_string(),
-                        });
                         maybe_snap = Some(guard.snapshot());
                     }
                 }
 
-                if let Some(tip) = tooltip_text {
-                    if let Some(tray) = handle_tick.tray_by_id("study-tray") {
-                        let _ = tray.set_tooltip(Some(&tip));
-                    }
-                }
                 if let Some(snap) = maybe_snap {
                     emit_snapshot(&handle_tick, &snap);
                 }

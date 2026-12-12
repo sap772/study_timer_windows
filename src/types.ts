@@ -114,6 +114,7 @@ export interface TimerEngine {
   pomodoro?: PomodoroRun | null;
   returnsToStudyAfterBreak?: boolean | null;
   focusActivity?: FocusActivity | null;
+  dismissedCompletionId?: string | null;
 }
 
 export interface StudySettings {

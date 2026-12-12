@@ -29,14 +29,8 @@ impl SystemStudyClock {
 }
 
 #[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-    fn QueryUnbiasedInterruptTime(unbiased_time: *mut u64) -> i32;
-    fn QueryInterruptTime(lp_interrupt_time: *mut u64);
-}
-
-#[cfg(windows)]
 fn raw_awake_seconds() -> f64 {
+    use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
     let mut ticks: u64 = 0;
     unsafe {
         if QueryUnbiasedInterruptTime(&mut ticks) != 0 {
@@ -48,6 +42,7 @@ fn raw_awake_seconds() -> f64 {
 
 #[cfg(windows)]
 fn raw_continuous_seconds() -> f64 {
+    use windows_sys::Win32::System::WindowsProgramming::QueryInterruptTime;
     let mut ticks: u64 = 0;
     unsafe {
         QueryInterruptTime(&mut ticks);
@@ -147,19 +142,19 @@ pub fn idle_seconds() -> f64 {
     0.0
 }
 
-type PauseCallback = Arc<Mutex<Option<Box<dyn Fn(PauseReason) + Send + Sync>>>>;
+type DeviceEventCallback = Arc<Mutex<Option<Box<dyn Fn(Option<PauseReason>) + Send + Sync>>>>;
 
 pub struct DeviceMonitor {
     pub flags: DeviceFlags,
-    on_pause: PauseCallback,
+    on_event: DeviceEventCallback,
 }
 
 impl DeviceMonitor {
-    pub fn start(callback: impl Fn(PauseReason) + Send + Sync + 'static) -> Self {
+    pub fn start(callback: impl Fn(Option<PauseReason>) + Send + Sync + 'static) -> Self {
         let flags = DeviceFlags::new();
-        let on_pause: PauseCallback = Arc::new(Mutex::new(Some(Box::new(callback))));
-        spawn_win32_listener(flags.clone(), on_pause.clone());
-        Self { flags, on_pause }
+        let on_event: DeviceEventCallback = Arc::new(Mutex::new(Some(Box::new(callback))));
+        spawn_win32_listener(flags.clone(), on_event.clone());
+        Self { flags, on_event }
     }
 
     pub fn idle_seconds(&self) -> f64 {
@@ -168,16 +163,15 @@ impl DeviceMonitor {
 
     #[allow(dead_code)]
     pub fn stop(&self) {
-        if let Ok(mut guard) = self.on_pause.lock() {
+        if let Ok(mut guard) = self.on_event.lock() {
             *guard = None;
         }
     }
 }
 
 #[cfg(windows)]
-fn spawn_win32_listener(flags: DeviceFlags, on_pause: PauseCallback) {
+fn spawn_win32_listener(flags: DeviceFlags, on_event: DeviceEventCallback) {
     use std::sync::OnceLock;
-    use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Power::{
@@ -187,31 +181,15 @@ fn spawn_win32_listener(flags: DeviceFlags, on_pause: PauseCallback) {
     use windows_sys::Win32::System::RemoteDesktop::{
         WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
     };
+    use windows_sys::Win32::System::SystemServices::{
+        GUID_CONSOLE_DISPLAY_STATE, GUID_LIDSWITCH_STATE_CHANGE,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
-        TranslateMessage, MSG, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW,
-    };
-
-    const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0x0000_0000;
-    const PBT_APMSUSPEND: u32 = 0x0004;
-    const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
-    const PBT_POWERSETTINGCHANGE: u32 = 0x8013;
-    const WTS_CONSOLE_CONNECT: u32 = 0x1;
-    const WTS_CONSOLE_DISCONNECT: u32 = 0x2;
-    const WTS_SESSION_LOCK: u32 = 0x7;
-    const WTS_SESSION_UNLOCK: u32 = 0x8;
-
-    const GUID_LIDSWITCH_STATE_CHANGE: GUID = GUID {
-        data1: 0xBA3E0F4D,
-        data2: 0xB817,
-        data3: 0x4094,
-        data4: [0xA2, 0xD1, 0xD5, 0x63, 0x79, 0xE6, 0xA0, 0xF3],
-    };
-    const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID {
-        data1: 0x6FE69556,
-        data2: 0x704A,
-        data3: 0x47A0,
-        data4: [0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47],
+        TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG, PBT_APMRESUMEAUTOMATIC,
+        PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
+        WNDCLASSW, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK,
+        WTS_SESSION_UNLOCK,
     };
 
     // Distinguish laptops (with a physical lid) from desktop PCs (no lid).
@@ -224,18 +202,18 @@ fn spawn_win32_listener(flags: DeviceFlags, on_pause: PauseCallback) {
 
     struct ListenerState {
         flags: DeviceFlags,
-        on_pause: PauseCallback,
+        on_event: DeviceEventCallback,
     }
 
     static LISTENER_STATE: OnceLock<ListenerState> = OnceLock::new();
     let _ = LISTENER_STATE.set(ListenerState {
         flags: flags.clone(),
-        on_pause,
+        on_event,
     });
 
-    fn emit_pause(reason: PauseReason) {
+    fn emit_event(reason: Option<PauseReason>) {
         if let Some(state) = LISTENER_STATE.get() {
-            if let Ok(guard) = state.on_pause.lock() {
+            if let Ok(guard) = state.on_event.lock() {
                 if let Some(cb) = guard.as_ref() {
                     cb(reason);
                 }
@@ -253,31 +231,39 @@ fn spawn_win32_listener(flags: DeviceFlags, on_pause: PauseCallback) {
             if msg == WM_POWERBROADCAST {
                 let event = wparam as u32;
                 if event == PBT_APMSUSPEND {
-                    emit_pause(PauseReason::SystemSleep);
+                    emit_event(Some(PauseReason::SystemSleep));
                 } else if event == PBT_APMRESUMEAUTOMATIC {
                     // Never auto-resume on wake.
                 } else if event == PBT_POWERSETTINGCHANGE && lparam != 0 {
                     let setting = &*(lparam as *const POWERBROADCAST_SETTING);
-                    let data_val = setting.Data[0];
-                    if setting.PowerSetting.data1 == GUID_LIDSWITCH_STATE_CHANGE.data1
-                        && setting.PowerSetting.data2 == GUID_LIDSWITCH_STATE_CHANGE.data2
-                        && setting.PowerSetting.data3 == GUID_LIDSWITCH_STATE_CHANGE.data3
-                        && setting.PowerSetting.data4 == GUID_LIDSWITCH_STATE_CHANGE.data4
-                    {
-                        let closed = data_val == 0;
-                        state.flags.lid_closed.store(closed, Ordering::Relaxed);
-                        if closed {
-                            emit_pause(PauseReason::LidClosed);
-                        }
-                    } else if setting.PowerSetting.data1 == GUID_CONSOLE_DISPLAY_STATE.data1
-                        && setting.PowerSetting.data2 == GUID_CONSOLE_DISPLAY_STATE.data2
-                        && setting.PowerSetting.data3 == GUID_CONSOLE_DISPLAY_STATE.data3
-                        && setting.PowerSetting.data4 == GUID_CONSOLE_DISPLAY_STATE.data4
-                    {
-                        let off = data_val == 0;
-                        state.flags.screen_asleep.store(off, Ordering::Relaxed);
-                        if off {
-                            emit_pause(PauseReason::ScreenOff);
+                    if setting.DataLength >= 1 {
+                        let data_val = setting.Data[0];
+                        if setting.PowerSetting.data1 == GUID_LIDSWITCH_STATE_CHANGE.data1
+                            && setting.PowerSetting.data2 == GUID_LIDSWITCH_STATE_CHANGE.data2
+                            && setting.PowerSetting.data3 == GUID_LIDSWITCH_STATE_CHANGE.data3
+                            && setting.PowerSetting.data4 == GUID_LIDSWITCH_STATE_CHANGE.data4
+                        {
+                            let closed = data_val == 0;
+                            let was_closed = state.flags.lid_closed.swap(closed, Ordering::Relaxed);
+                            if closed {
+                                emit_event(Some(PauseReason::LidClosed));
+                            } else if was_closed {
+                                // Never auto-resume on lid open; refresh UI availability.
+                                emit_event(None);
+                            }
+                        } else if setting.PowerSetting.data1 == GUID_CONSOLE_DISPLAY_STATE.data1
+                            && setting.PowerSetting.data2 == GUID_CONSOLE_DISPLAY_STATE.data2
+                            && setting.PowerSetting.data3 == GUID_CONSOLE_DISPLAY_STATE.data3
+                            && setting.PowerSetting.data4 == GUID_CONSOLE_DISPLAY_STATE.data4
+                        {
+                            let off = data_val == 0;
+                            let was_off = state.flags.screen_asleep.swap(off, Ordering::Relaxed);
+                            if off {
+                                emit_event(Some(PauseReason::ScreenOff));
+                            } else if was_off {
+                                // Never auto-resume on display wake; refresh UI availability.
+                                emit_event(None);
+                            }
                         }
                     }
                 }
@@ -285,17 +271,21 @@ fn spawn_win32_listener(flags: DeviceFlags, on_pause: PauseCallback) {
                 match wparam as u32 {
                     WTS_SESSION_LOCK => {
                         state.flags.screen_locked.store(true, Ordering::Relaxed);
-                        emit_pause(PauseReason::ScreenLocked);
+                        emit_event(Some(PauseReason::ScreenLocked));
                     }
                     WTS_SESSION_UNLOCK => {
-                        state.flags.screen_locked.store(false, Ordering::Relaxed);
+                        if state.flags.screen_locked.swap(false, Ordering::Relaxed) {
+                            emit_event(None);
+                        }
                     }
                     WTS_CONSOLE_DISCONNECT => {
                         state.flags.session_inactive.store(true, Ordering::Relaxed);
-                        emit_pause(PauseReason::SessionInactive);
+                        emit_event(Some(PauseReason::SessionInactive));
                     }
                     WTS_CONSOLE_CONNECT => {
-                        state.flags.session_inactive.store(false, Ordering::Relaxed);
+                        if state.flags.session_inactive.swap(false, Ordering::Relaxed) {
+                            emit_event(None);
+                        }
                     }
                     _ => {}
                 }
@@ -336,25 +326,27 @@ fn spawn_win32_listener(flags: DeviceFlags, on_pause: PauseCallback) {
         );
         if hwnd.is_null() {
             flags.lid_monitor_failed.store(true, Ordering::Relaxed);
+            emit_event(None);
             return;
         }
         let lid_handle = RegisterPowerSettingNotification(
-            hwnd as *mut _,
+            hwnd,
             &GUID_LIDSWITCH_STATE_CHANGE,
             DEVICE_NOTIFY_WINDOW_HANDLE,
         );
-        if lid_handle.is_null() {
+        if lid_handle == 0 {
             flags.lid_monitor_failed.store(true, Ordering::Relaxed);
+            emit_event(None);
         }
         let _ = RegisterPowerSettingNotification(
-            hwnd as *mut _,
+            hwnd,
             &GUID_CONSOLE_DISPLAY_STATE,
             DEVICE_NOTIFY_WINDOW_HANDLE,
         );
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
 
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, hwnd, 0, 0) > 0 {
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -362,4 +354,45 @@ fn spawn_win32_listener(flags: DeviceFlags, on_pause: PauseCallback) {
 }
 
 #[cfg(not(windows))]
-fn spawn_win32_listener(_flags: DeviceFlags, _on_pause: PauseCallback) {}
+fn spawn_win32_listener(_flags: DeviceFlags, _on_event: DeviceEventCallback) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_pc_is_not_blocked_if_lid_monitor_fails() {
+        let flags = DeviceFlags::new();
+        flags.lid_present.store(false, Ordering::Relaxed);
+        flags.lid_monitor_failed.store(true, Ordering::Relaxed);
+        assert!(flags.can_start());
+        assert_eq!(flags.blocking_message(), None);
+    }
+
+    #[test]
+    fn laptop_is_blocked_if_lid_monitor_fails_or_lid_closed_or_locked() {
+        let flags = DeviceFlags::new();
+        flags.lid_present.store(true, Ordering::Relaxed);
+        flags.lid_monitor_failed.store(true, Ordering::Relaxed);
+        assert!(!flags.can_start());
+        assert!(flags.blocking_message().is_some());
+
+        flags.lid_monitor_failed.store(false, Ordering::Relaxed);
+        assert!(flags.can_start());
+
+        flags.lid_closed.store(true, Ordering::Relaxed);
+        assert!(!flags.can_start());
+        assert_eq!(
+            flags.blocking_message(),
+            Some("Open your laptop to start studying.")
+        );
+
+        flags.lid_closed.store(false, Ordering::Relaxed);
+        flags.screen_locked.store(true, Ordering::Relaxed);
+        assert!(!flags.can_start());
+        assert_eq!(
+            flags.blocking_message(),
+            Some("Unlock your PC to resume studying.")
+        );
+    }
+}

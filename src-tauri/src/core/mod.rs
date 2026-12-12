@@ -11,7 +11,7 @@ pub use timer_engine::*;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, TimeZone, Utc};
+    use chrono::{Duration, Local, TimeZone, Utc};
 
     #[test]
     fn pomodoro_balanced_matches_spec() {
@@ -160,13 +160,17 @@ mod tests {
 
     #[test]
     fn study_day_rolls_over_only_after_two_hours_rest() {
-        let t_late = Utc.with_ymd_and_hms(2026, 12, 11, 23, 30, 0).unwrap();
+        let local_today = Local::now().date_naive();
+        let next_local_midnight = local_start_of_day(local_today + Duration::days(1));
+        let t_late = next_local_midnight - Duration::minutes(30);
         let mut ctx = StudyDayContext::new(t_late);
         ctx.begin_rest(TimeSample::new(t_late, 0.0, Some(0.0)));
+        // 1 hour of rest (30m past midnight) -> still does NOT roll over
         let t_mid = t_late + Duration::seconds(3600);
         assert!(!ctx.advance(TimeSample::new(t_mid, 3600.0, Some(3600.0))));
+        // 2 hours of rest (90m past midnight) -> rolls over to next day
         let t_after = t_late + Duration::seconds(7200);
-        let _ = ctx.advance(TimeSample::new(t_after, 7200.0, Some(7200.0)));
+        assert!(ctx.advance(TimeSample::new(t_after, 7200.0, Some(7200.0))));
     }
 
     #[test]

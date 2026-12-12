@@ -542,7 +542,7 @@ impl StudyStore {
     }
 }
 
-fn encode_json<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
+fn encode_json<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, String> {
     serde_json::to_vec(value).map_err(|e| format!("JSON encode error: {e}"))
 }
 

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Play,
   Pause,
@@ -126,17 +126,24 @@ export const TimerPage: React.FC<Props> = ({
   onPrepareRepeat,
 }) => {
   const { engine, settings, sessions } = snapshot;
-  const now = new Date(snapshot.now);
+  const [clientNowMs, setClientNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setClientNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(id);
+  }, []);
+  const nowMs = Math.max(new Date(snapshot.now).getTime(), clientNowMs);
+  const now = useMemo(() => new Date(nowMs), [nowMs]);
   const studyDate = engine.studyDay?.key ? dateFromKey(engine.studyDay.key) : now;
   const yesterdayDate = addDays(studyDate, -1);
   const continuingOvernight = dateKey(studyDate) !== dateKey(now);
 
   const phase = engine.phase;
   const isBreak = phase === "breakRunning" || phase === "breakPaused";
-  const isSetup = phase === "ready" || phase === "completed";
+  const hasPreviousDayPaused = phase === "paused" && Boolean(engine.previousSessionId);
+  const isSetup = phase === "ready" || phase === "completed" || hasPreviousDayPaused;
   const isPreparing = snapshot.startDelayRemaining != null;
   const sessionInProgress =
-    Boolean(engine.session) && engine.session?.finishedAt == null && phase !== "ready" && phase !== "completed";
+    Boolean(engine.session) && engine.session?.finishedAt == null && !isSetup && !isBreak;
 
   const breakTiming: BreakTiming = isBreak
     ? engine.breakTiming ?? "countdown"
@@ -160,8 +167,16 @@ export const TimerPage: React.FC<Props> = ({
   const [newShortcutText, setNewShortcutText] = useState("");
   const [editingActiveSubject, setEditingActiveSubject] = useState(false);
   const [activeSubjectDraft, setActiveSubjectDraft] = useState("");
+  const [detailFocused, setDetailFocused] = useState(false);
+  const [activeDetailDraft, setActiveDetailDraft] = useState("");
   const [showTotalsMenu, setShowTotalsMenu] = useState(false);
   const [undoDismissedNoteId, setUndoDismissedNoteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!detailFocused) {
+      setActiveDetailDraft(engine.session?.detail ?? "");
+    }
+  }, [detailFocused, engine.session?.id, engine.session?.detail]);
 
   // Qualified finished sessions for Today / Week / Month / Yesterday totals
   const minDaySeconds = (settings.minimumDayMinutes ?? 10) * 60;
@@ -204,8 +219,12 @@ export const TimerPage: React.FC<Props> = ({
 
   // Next-session note for the currently typed or active subject (Study 2.1.15)
   const activeOrTypedSubject = isSetup ? subject : engine.session?.subject ?? "";
+  const activeSubjectKey = subjectKey(activeOrTypedSubject);
+  useEffect(() => {
+    setUndoDismissedNoteId(null);
+  }, [activeSubjectKey]);
   const nextSessionNoteMatch = useMemo(() => {
-    const key = subjectKey(activeOrTypedSubject);
+    const key = activeSubjectKey;
     if (!key) return null;
     const dismissed = new Set(settings.dismissedNextSessionNotes ?? []);
     return (
@@ -218,14 +237,14 @@ export const TimerPage: React.FC<Props> = ({
           !dismissed.has(s.id)
       ) ?? null
     );
-  }, [activeOrTypedSubject, sessions, settings.dismissedNextSessionNotes]);
+  }, [activeSubjectKey, sessions, settings.dismissedNextSessionNotes]);
 
   const suggestedDuration = useMemo(
     () =>
       isSetup && !breakSelected && selectedMode === "focus"
         ? subjectFocusSuggestion(subject, sessions, now)
         : null,
-    [isSetup, breakSelected, selectedMode, subject, sessions, snapshot.now]
+    [isSetup, breakSelected, selectedMode, subject, sessions, nowMs]
   );
 
   // Clock text & finish estimate
@@ -292,7 +311,7 @@ export const TimerPage: React.FC<Props> = ({
     phase,
     isBreak,
     settings.startDelaySeconds,
-    snapshot.now,
+    nowMs,
   ]);
 
   const header = companionHeader(phase, todayTotal, sessions.length > 0, now);
@@ -368,6 +387,7 @@ export const TimerPage: React.FC<Props> = ({
   const showsCompletion =
     phase === "completed" &&
     engine.session?.finishedAt &&
+    engine.dismissedCompletionId !== engine.session.id &&
     now.getTime() - new Date(engine.session.finishedAt).getTime() < 300_000;
 
   const recentEntries = useMemo(
@@ -597,12 +617,34 @@ export const TimerPage: React.FC<Props> = ({
                   style={{ fontSize: 12, color: "var(--study-secondary)" }}
                   placeholder="Add a note…"
                   disabled={isPreparing || Boolean(snapshot.saveError)}
-                  value={isSetup ? detailDraft : engine.session?.detail ?? ""}
-                  onChange={(e) =>
+                  value={
                     isSetup
-                      ? setDetailDraft(e.target.value)
-                      : onUpdateActiveMeta(undefined, e.target.value)
+                      ? detailDraft
+                      : detailFocused
+                      ? activeDetailDraft
+                      : engine.session?.detail ?? ""
                   }
+                  onFocus={() => {
+                    if (!isSetup) {
+                      setActiveDetailDraft(engine.session?.detail ?? "");
+                      setDetailFocused(true);
+                    }
+                  }}
+                  onBlur={() => {
+                    if (!isSetup && detailFocused) {
+                      setDetailFocused(false);
+                      onUpdateActiveMeta(undefined, activeDetailDraft);
+                    }
+                  }}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (isSetup) {
+                      setDetailDraft(val);
+                    } else {
+                      setActiveDetailDraft(val);
+                      onUpdateActiveMeta(undefined, val);
+                    }
+                  }}
                 />
               </div>
             )}
@@ -816,6 +858,17 @@ export const TimerPage: React.FC<Props> = ({
                     <Play size={14} />{" "}
                     {engine.previousSessionId ? "Start fresh" : "Start studying"}
                   </button>
+                  {hasPreviousDayPaused && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={!snapshot.canTrack}
+                      onClick={onResume}
+                      title="Continue your paused session from the earlier study day"
+                    >
+                      Resume previous
+                    </button>
+                  )}
                   <select
                     className="input-box"
                     style={{ width: 115, height: 42, fontSize: 12 }}
@@ -895,6 +948,10 @@ export const TimerPage: React.FC<Props> = ({
           {snapshot.deviceWarning ? (
             <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "var(--study-orange)" }}>
               <AlertCircle size={13} /> {snapshot.deviceWarning}
+            </div>
+          ) : hasPreviousDayPaused ? (
+            <div style={{ textAlign: "center", fontSize: 11, color: "var(--study-secondary)" }}>
+              Your earlier session is still paused. Start fresh to save it, or resume it.
             </div>
           ) : !isSetup && engine.pauseReason && engine.pauseReason !== "manual" ? (
             <div style={{ textAlign: "center", fontSize: 11, color: "var(--study-secondary)" }}>
